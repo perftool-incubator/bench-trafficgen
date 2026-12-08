@@ -2042,7 +2042,13 @@ def handle_trial_process_stderr(process, trial_params, stats, tmp_stats, streams
                                       # than the TX target due to real DUT loss.
                                       # unwrap_u32_counter only needs expected within
                                       # +/-2^31 of truth for round() to select the
-                                      # correct k (a +/-23.8 Mpps margin at 90s).
+                                      # correct k. The tolerable pps error scales as
+                                      # 2^31/runtime: +/-23.8 Mpps at 90s, ~0.6 Mpps
+                                      # at 1h, ~25 kpps at 24h, so long trials
+                                      # tolerate less rate-field error. On
+                                      # fixed-frame-size streams the 64-bit
+                                      # obytes/ibytes counters can cross-check a
+                                      # suspected wrap.
                                       tx_pps_snap = float(tx_port.get('tx_pps', 0) or 0)
                                       rx_pps_snap = float(rx_port.get('rx_pps', 0) or 0)
                                       target_pps = float(stats[device_pair['tx']].get('tx_pps_target', 0.0) or 0.0)
@@ -3082,11 +3088,13 @@ def evaluate_trial(trial_params, trial_stats):
                                     trial_result))
                elif trial_params['loss_granularity'] == 'device':
                     if trial_stats[dev_pair['rx']]['rx_active']:
-                         if trial_stats[dev_pair['rx']]['rx_lost_packets_pct'] < 0:
+                         if trial_stats[dev_pair['rx']]['rx_lost_packets'] < -trial_params['negative_packet_loss_tolerance']:
                               trial_result = trial_params['negative_packet_loss_mode']
-                              bs_logger("\t(trial failed requirement, negative device packet loss, device pair: %d -> %d, trial result status: modified, trial result: %s)" %
+                              bs_logger("\t(trial failed requirement, negative device packet loss, device pair: %d -> %d, excess_rx: %d, tolerance: %d, trial result status: modified, trial result: %s)" %
                                         (dev_pair['tx'],
                                          dev_pair['rx'],
+                                         abs(trial_stats[dev_pair['rx']]['rx_lost_packets']),
+                                         trial_params['negative_packet_loss_tolerance'],
                                          trial_result))
 
                          requirement_msg = "passed"
@@ -3259,6 +3267,9 @@ def main():
     setup_config_var("rate_tolerance_failure", t_global.args.rate_tolerance_failure, trial_params)
     setup_config_var("rate_tolerance", t_global.args.rate_tolerance, trial_params)
     setup_config_var("negative_packet_loss_mode", t_global.args.negative_packet_loss_mode, trial_params)
+    setup_config_var("unwrap_device_stats", t_global.args.unwrap_device_stats, trial_params)
+    setup_config_var("tx_ceiling_detection", t_global.args.tx_ceiling_detection, trial_params)
+    setup_config_var("negative_packet_loss_tolerance", t_global.args.negative_packet_loss_tolerance, trial_params)
     setup_config_var("duplicate_packet_failure_mode", t_global.args.duplicate_packet_failure_mode, trial_params)
     setup_config_var("one_shot", t_global.args.one_shot, trial_params)
     setup_config_var("min_rate", t_global.args.min_rate, trial_params)
@@ -3312,9 +3323,6 @@ def main():
          setup_config_var('teaching_warmup_packet_type', t_global.args.teaching_warmup_packet_type, trial_params)
          setup_config_var('teaching_measurement_packet_type', t_global.args.teaching_measurement_packet_type, trial_params)
          setup_config_var("use_device_stats", t_global.args.use_device_stats, trial_params)
-         setup_config_var("unwrap_device_stats", t_global.args.unwrap_device_stats, trial_params)
-         setup_config_var("tx_ceiling_detection", t_global.args.tx_ceiling_detection, trial_params)
-         setup_config_var("negative_packet_loss_tolerance", t_global.args.negative_packet_loss_tolerance, trial_params)
          setup_config_var('send_teaching_warmup', t_global.args.send_teaching_warmup, trial_params)
          setup_config_var('send_teaching_measurement', t_global.args.send_teaching_measurement, trial_params)
 
@@ -3833,6 +3841,17 @@ def main():
                                   if trial_result == 'retry-to-fail':
                                        retries = 0
                                        trial_result = 'fail'
+                             else:
+                                  if cap_rate is not None:
+                                       bs_logger("TX ceiling observed at %s Mpps but not applied as a cap (cap candidate: %s%s, previous fail rate: %s%s)" %
+                                                 (commify(tx_ceiling_mpps),
+                                                  commify(cap_rate),
+                                                  cap_unit,
+                                                  commify(prev_fail_rate),
+                                                  cap_unit))
+                                  else:
+                                       bs_logger("TX ceiling observed at %s Mpps but not applied as a cap (no active TX target to convert the ceiling to the current rate unit)" %
+                                                 (commify(tx_ceiling_mpps),))
 
               if t_global.args.one_shot == 1 and not do_warmup:
                    bs_logger("Finished binary-search") # this message triggers pbench to stop default tools
@@ -3922,6 +3941,17 @@ def main():
                                   rate = 100.0
                                   bs_logger("Disabling upward binary searching since the traffic generator is trex-txrx and the rate is 100% which is line rate")
                                   trial_params['disable_upward_search'] = True
+                             if tx_ceiling_cap_rate is not None and rate > tx_ceiling_cap_rate:
+                                  if t_global.args.rate_unit == '%':
+                                       cap_unit = '%'
+                                  else:
+                                       cap_unit = ' Mpps'
+                                  bs_logger("Limiting upward search restart to the detected TX ceiling of %s%s" %
+                                            (commify(tx_ceiling_cap_rate), cap_unit))
+                                  rate = tx_ceiling_cap_rate
+                                  if rate <= initial_rate:
+                                       bs_logger("Disabling upward search since the detected TX ceiling is not above the current rate")
+                                       trial_params['disable_upward_search'] = True
                              initial_rate = rate
                              prev_rate = 0
                              prev_pass_rate = [0]

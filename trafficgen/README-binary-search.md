@@ -97,6 +97,14 @@ Omit `disable-device-stats-unwrap` or set it `OFF` to keep unwrap enabled.
 This does not raise the TRex 64-byte TX ceiling in hardware mode; that is a
 generator limit, not a counter-wrap bug.
 
+The unwrap correction is only as trustworthy as the rate fields: the expected
+count must land within ±2^31 packets of truth for the wrap count to be
+selected correctly, so the tolerable rate error shrinks as runtime grows —
+about ±23.8 Mpps at 90 s, ±0.6 Mpps at 1 h, ±25 kpps at 24 h. If both the raw
+counters and `tx_pps`/`rx_pps` are wrong, unwrap can mis-correct; on
+fixed-frame-size streams the 64-bit `obytes`/`ibytes` counters can cross-check
+a suspected wrap.
+
 ## TX ceiling detection (`--disable-tx-ceiling-detection`)
 
 Some NICs (notably Intel E810 with `net_ice` in hardware mode) cannot sustain
