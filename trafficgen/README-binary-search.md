@@ -63,6 +63,104 @@ Minimum required options for STL mode:
 
 Note that you must use two physical devices connected to a DUT or loopback.
 
+## Device stats (`--use-device-stats`)
+
+Use NIC port counters instead of TRex stream/flow stats. This is required on
+NICs whose hardware flow stats are unreliable (Intel ice/E810, and
+automatically forced for `net_ixgbe` / 82599).
+
+Those port packet counters are 32-bit on several Intel drivers. During a long
+trial they wrap, which binary-search used to treat as enormous packet loss
+(often exactly `2^32` lost packets) even when TRex `tx_pps`/`rx_pps` still
+matched. Frame size only changes *when* wrap happens (64-byte trials wrap
+sooner than jumbo); the correction is packet-count based and applies to all
+frame sizes.
+
+By default, when `--use-device-stats` is on, binary-search unwraps
+`opackets`/`ipackets` using the non-wrapping rate fields (`pps * runtime`)
+before computing loss. Wrap events are logged as
+`Device stats unwrap TX|RX`. Disable only to debug or on NICs with proven
+64-bit port counters:
+
+```
+--disable-device-stats-unwrap
+```
+
+Run file (rickshaw `ON`/`OFF`):
+
+```json
+{ "arg": "use-device-stats", "vals": ["ON"], "role": "client" },
+{ "arg": "disable-device-stats-unwrap", "vals": ["OFF"], "role": "client" }
+```
+
+Omit `disable-device-stats-unwrap` or set it `OFF` to keep unwrap enabled.
+This does not raise the TRex 64-byte TX ceiling in hardware mode; that is a
+generator limit, not a counter-wrap bug.
+
+The unwrap correction is only as trustworthy as the rate fields: the expected
+count must land within ±2^31 packets of truth for the wrap count to be
+selected correctly, so the tolerable rate error shrinks as runtime grows —
+about ±23.8 Mpps at 90 s, ±0.6 Mpps at 1 h, ±25 kpps at 24 h. If both the raw
+counters and `tx_pps`/`rx_pps` are wrong, unwrap can mis-correct; on
+fixed-frame-size streams the 64-bit `obytes`/`ibytes` counters can cross-check
+a suspected wrap.
+
+## Negative packet loss tolerance (`--negative-packet-loss-tolerance`)
+
+Some NICs overcount RX: i40e/XXV710 ports report roughly two extra packets
+per port (LLDP/FDIR control packets), so RX can exceed TX even with zero real
+loss. `--negative-packet-loss-tolerance` treats that bias as an absolute
+packet count instead of a percentage: negative loss fails a trial only when
+`rx_packets - tx_packets` exceeds the tolerance, per device pair, direction,
+and stream. Default `0` keeps the strict behavior. For 8 i40e ports (~16
+extra packets total), `100` covers the bias with margin:
+
+```
+--negative-packet-loss-tolerance=100
+```
+
+Run file (rickshaw, list of non-negative integers):
+
+```json
+{ "arg": "negative-packet-loss-tolerance", "vals": ["100"], "role": "client" }
+```
+
+## TX ceiling detection (`--disable-tx-ceiling-detection`)
+
+Some NICs (notably Intel E810 with `net_ice` in hardware mode) cannot sustain
+the theoretical line rate at small frame sizes. For example, E810 100G ports
+typically saturate at ~58 Mpps with 64-byte frames — only ~39% of the 148.8
+Mpps line rate. When binary-search requests a rate above this ceiling, the TRex
+TX queue fills up (`queue_full > 0`), the trial times out, and rate tolerance
+checks fail.
+
+By default, binary-search detects this condition: two consecutive failed
+trials with `queue_full > 0`, timeout, and TX rate outside tolerance at a
+consistent achieved TX rate automatically cap the search upper bound to the
+observed hardware ceiling. Each TX device's ceiling is tracked separately and
+the cap is the limiting (lowest) one, so with heterogeneous port speeds a
+slower port caps the search even when a faster port drives the maximum
+observed rate. This prevents wasting trials on unreachable rates and avoids
+TRex stability issues from prolonged saturation.
+
+Detection is logged as:
+```
+TX ceiling detected: device 1 saturates at 58.5 Mpps. Capping search upper bound at 39.3%.
+```
+
+Disable only when investigating NIC performance or when the ceiling is expected
+to be transient:
+
+```
+--disable-tx-ceiling-detection
+```
+
+Run file:
+
+```json
+{ "arg": "disable-tx-ceiling-detection", "vals": ["OFF"], "role": "client" }
+```
+
 ## Running (ASTF Mode)
 
 For stateful traffic (OVS+conntrack, NAT, firewalls):

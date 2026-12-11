@@ -1,0 +1,17 @@
+name: trafficgen-tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run trafficgen unit tests
+        run: |
+          python3 trafficgen/test_device_stats_unwrap.py
+          python3 trafficgen/test_tx_ceiling_detection.py
+          python3 trafficgen/test_evaluate_trial_profile.py
