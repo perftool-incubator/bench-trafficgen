@@ -573,7 +573,7 @@ def process_options ():
                         )
     parser.add_argument('--disable-tx-ceiling-detection',
                         dest='tx_ceiling_detection',
-                        help='Do not auto-detect and cap the search at the NIC TX rate ceiling. When enabled (the default), binary-search detects NIC saturation (queue_full + timeout + rate tolerance failure) and automatically lowers the search upper bound to the observed maximum TX rate.',
+                        help='Do not auto-detect and cap the search at the NIC TX rate ceiling. When enabled (the default), binary-search detects NIC saturation (queue_full + timeout + rate tolerance failure) and automatically lowers the search upper bound to the limiting (lowest) TX ceiling across saturated devices.',
                         action = 'store_false',
                         )
     parser.add_argument('--negative-packet-loss-tolerance',
@@ -3645,11 +3645,11 @@ def main():
     if trial_params['min_rate'] != 0:
          minimum_rate = trial_params['min_rate']
 
-    tx_ceiling_mpps = None
-    tx_ceiling_observations = 0
-    # Once the NIC TX ceiling is confirmed, this holds the cap expressed in
-    # the search's rate unit (% or mpps). It persists across trials and is
-    # applied as an upper bound when the search picks the next rate.
+    tx_ceiling_state = {}
+    # Once a TX ceiling is confirmed, this holds the limiting (lowest
+    # per-device) cap expressed in the search's rate unit (% or mpps).
+    # It persists across trials and is applied as an upper bound when
+    # the search picks the next rate.
     tx_ceiling_cap_rate = None
 
     bs_logger("Starting binary-search") # this message triggers pbench to start default tools
@@ -3793,10 +3793,11 @@ def main():
                    bs_logger('(trial failed one or more requirements)')
 
               # TX ceiling detection: when the NIC cannot sustain the
-              # requested rate (queue_full + timeout), record the observed
-              # maximum TX rate as a cap. The cap is enforced below when the
-              # search picks the next rate, so it stops probing unreachable
-              # rates. Skip once a cap is already established.
+              # requested rate (queue_full + timeout), record each
+              # saturated TX device's achieved rate as its ceiling. The
+              # cap is enforced below when the search picks the next
+              # rate, so it stops probing unreachable rates. Skip once a
+              # cap is already established.
               if (trial_params.get('tx_ceiling_detection', True) and
                   tx_ceiling_cap_rate is None and
                   not do_warmup and
@@ -3805,53 +3806,48 @@ def main():
                   trial_stats['global'].get('tx_rate_tolerance_failed', False) and
                   trial_stats['global'].get('queue_full', 0) > 0 and
                   trial_stats['global'].get('timeout', False)):
-                   # Find the max achieved TX rate across all active device pairs
-                   observed_max_mpps = 0.0
+                   # Only devices that saturated below their own target
+                   # carry ceiling evidence; a device that met or overshot
+                   # its target has no ceiling to record.
+                   device_targets = {}
+                   saturated_devices = {}
                    for dev_pair in trial_params['test_dev_pairs']:
                         if trial_stats[dev_pair['tx']]['tx_active']:
-                             achieved = trial_stats[dev_pair['tx']]['tx_pps'] / 1000000.0
-                             if achieved > observed_max_mpps:
-                                  observed_max_mpps = achieved
-                   if observed_max_mpps > 0:
-                        tx_ceiling_mpps, tx_ceiling_observations = detect_tx_ceiling(
-                             observed_max_mpps, tx_ceiling_mpps, tx_ceiling_observations)
+                             target_mpps = float(trial_stats[dev_pair['tx']].get('tx_pps_target', 0.0) or 0.0) / 1000000.0
+                             achieved_mpps = trial_stats[dev_pair['tx']]['tx_pps'] / 1000000.0
+                             device_targets[dev_pair['tx']] = target_mpps
+                             if tx_saturated_below_target(achieved_mpps, target_mpps, trial_params['rate_tolerance']):
+                                  saturated_devices[dev_pair['tx']] = achieved_mpps
+                   if saturated_devices:
+                        cap = detect_tx_ceiling_cap(
+                             tx_ceiling_state, saturated_devices, device_targets, rate, trial_params.get('rate_unit'))
 
-                        if tx_ceiling_observations >= TX_CEILING_MIN_OBSERVATIONS:
+                        if cap is not None:
                              if trial_params.get('rate_unit') == '%':
-                                  # Convert the Mpps ceiling to a percentage of
-                                  # line rate using this trial's target as the
-                                  # reference.
-                                  target_mpps = 0.0
-                                  for dev_pair in trial_params['test_dev_pairs']:
-                                       if trial_stats[dev_pair['tx']]['tx_active']:
-                                            target_mpps = trial_stats[dev_pair['tx']]['tx_pps_target'] / 1000000.0
-                                            break
-                                  cap_rate = ceiling_to_rate_pct(tx_ceiling_mpps, target_mpps, rate)
                                   cap_unit = '%'
                              else:
-                                  cap_rate = tx_ceiling_mpps
                                   cap_unit = ' Mpps'
 
-                             if cap_rate is not None and cap_rate < prev_fail_rate:
-                                  tx_ceiling_cap_rate = cap_rate
-                                  bs_logger("TX ceiling detected: NIC saturates at %s Mpps. Capping search upper bound at %s%s." %
-                                            (commify(tx_ceiling_mpps), commify(cap_rate), cap_unit))
+                             if cap['cap_rate'] is not None and cap['cap_rate'] < prev_fail_rate:
+                                  tx_ceiling_cap_rate = cap['cap_rate']
+                                  bs_logger("TX ceiling detected: device %s saturates at %s Mpps. Capping search upper bound at %s%s." %
+                                            (cap['device'], commify(cap['ceiling_mpps']), commify(cap['cap_rate']), cap_unit))
                                   # A saturated trial can never satisfy its
                                   # requirements, so stop burning retries on it.
                                   if trial_result == 'retry-to-fail':
                                        retries = 0
                                        trial_result = 'fail'
+                             elif cap['cap_rate'] is not None:
+                                  bs_logger("TX ceiling observed on device %s at %s Mpps but not applied as a cap (cap candidate: %s%s, previous fail rate: %s%s)" %
+                                            (cap['device'],
+                                             commify(cap['ceiling_mpps']),
+                                             commify(cap['cap_rate']),
+                                             cap_unit,
+                                             commify(prev_fail_rate),
+                                             cap_unit))
                              else:
-                                  if cap_rate is not None:
-                                       bs_logger("TX ceiling observed at %s Mpps but not applied as a cap (cap candidate: %s%s, previous fail rate: %s%s)" %
-                                                 (commify(tx_ceiling_mpps),
-                                                  commify(cap_rate),
-                                                  cap_unit,
-                                                  commify(prev_fail_rate),
-                                                  cap_unit))
-                                  else:
-                                       bs_logger("TX ceiling observed at %s Mpps but not applied as a cap (no active TX target to convert the ceiling to the current rate unit)" %
-                                                 (commify(tx_ceiling_mpps),))
+                                  bs_logger("TX ceiling observed at %s Mpps but not applied as a cap (no active TX target to convert the ceiling to the current rate unit)" %
+                                            (commify(cap['ceiling_mpps']),))
 
               if t_global.args.one_shot == 1 and not do_warmup:
                    bs_logger("Finished binary-search") # this message triggers pbench to stop default tools

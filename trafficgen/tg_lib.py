@@ -185,3 +185,53 @@ def tx_rate_outside_tolerance(tx_pps, target_pps, tolerance_pct):
      return float(tx_pps) < lower or float(tx_pps) > upper
 
 
+def tx_saturated_below_target(achieved_mpps, target_mpps, tolerance_pct):
+     """True when achieved TX is below its target by more than the rate
+     tolerance: evidence the device saturated below its requested rate.
+     A device that met or overshot its target carries no ceiling.
+     """
+     return (achieved_mpps > 0 and target_mpps > 0 and
+             achieved_mpps < target_mpps and
+             tx_rate_outside_tolerance(achieved_mpps, target_mpps, tolerance_pct))
+
+
+def detect_tx_ceiling_cap(state, observations, targets_mpps, rate, rate_unit):
+     """Update per-device TX ceiling state and return the limiting cap.
+
+     state maps each TX device to its (ceiling_mpps, observations) tuple
+     and is updated in place.  observations maps the devices that
+     saturated this trial to their achieved Mpps.  targets_mpps maps
+     every active TX device to its target Mpps for the current trial.
+
+     Returns None until a device has TX_CEILING_MIN_OBSERVATIONS
+     consistent observations, else {'cap_rate', 'device',
+     'ceiling_mpps'} for the limiting (lowest-cap) confirmed device.  In
+     '%' mode each confirmed device's ceiling is converted with that
+     device's own target, so heterogeneous port speeds cap at the
+     slowest port, not the fastest; cap_rate is None when no confirmed
+     device's target can be converted.
+     """
+     for device, achieved_mpps in observations.items():
+          ceiling, obs = state.get(device, (None, 0))
+          state[device] = detect_tx_ceiling(achieved_mpps, ceiling, obs)
+
+     confirmed = [(device, ceiling) for device, (ceiling, obs) in state.items()
+                  if obs >= TX_CEILING_MIN_OBSERVATIONS]
+     if not confirmed:
+          return None
+
+     if rate_unit == '%':
+          caps = []
+          for device, ceiling in confirmed:
+               cap = ceiling_to_rate_pct(ceiling, targets_mpps.get(device, 0.0), rate)
+               if cap is not None:
+                    caps.append((cap, device, ceiling))
+          if not caps:
+               return {'cap_rate': None, 'device': confirmed[0][0], 'ceiling_mpps': confirmed[0][1]}
+          cap_rate, device, ceiling = min(caps)
+     else:
+          ceiling, device = min((ceiling, device) for device, ceiling in confirmed)
+          cap_rate = ceiling
+     return {'cap_rate': cap_rate, 'device': device, 'ceiling_mpps': ceiling}
+
+

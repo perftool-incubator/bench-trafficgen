@@ -105,6 +105,26 @@ counters and `tx_pps`/`rx_pps` are wrong, unwrap can mis-correct; on
 fixed-frame-size streams the 64-bit `obytes`/`ibytes` counters can cross-check
 a suspected wrap.
 
+## Negative packet loss tolerance (`--negative-packet-loss-tolerance`)
+
+Some NICs overcount RX: i40e/XXV710 ports report roughly two extra packets
+per port (LLDP/FDIR control packets), so RX can exceed TX even with zero real
+loss. `--negative-packet-loss-tolerance` treats that bias as an absolute
+packet count instead of a percentage: negative loss fails a trial only when
+`rx_packets - tx_packets` exceeds the tolerance, per device pair, direction,
+and stream. Default `0` keeps the strict behavior. For 8 i40e ports (~16
+extra packets total), `100` covers the bias with margin:
+
+```
+--negative-packet-loss-tolerance=100
+```
+
+Run file (rickshaw, list of non-negative integers):
+
+```json
+{ "arg": "negative-packet-loss-tolerance", "vals": ["100"], "role": "client" }
+```
+
 ## TX ceiling detection (`--disable-tx-ceiling-detection`)
 
 Some NICs (notably Intel E810 with `net_ice` in hardware mode) cannot sustain
@@ -114,15 +134,18 @@ Mpps line rate. When binary-search requests a rate above this ceiling, the TRex
 TX queue fills up (`queue_full > 0`), the trial times out, and rate tolerance
 checks fail.
 
-By default, binary-search detects this condition: two consecutive trials with
-both `queue_full > 0` AND timeout at a consistent achieved TX rate
-automatically caps the search upper bound to the observed hardware ceiling.
-This prevents wasting trials on unreachable rates and avoids TRex stability
-issues from prolonged saturation.
+By default, binary-search detects this condition: two consecutive failed
+trials with `queue_full > 0`, timeout, and TX rate outside tolerance at a
+consistent achieved TX rate automatically cap the search upper bound to the
+observed hardware ceiling. Each TX device's ceiling is tracked separately and
+the cap is the limiting (lowest) one, so with heterogeneous port speeds a
+slower port caps the search even when a faster port drives the maximum
+observed rate. This prevents wasting trials on unreachable rates and avoids
+TRex stability issues from prolonged saturation.
 
 Detection is logged as:
 ```
-TX ceiling detected: NIC saturates at 58.5 Mpps. Capping search upper bound at 39.3%.
+TX ceiling detected: device 1 saturates at 58.5 Mpps. Capping search upper bound at 39.3%.
 ```
 
 Disable only when investigating NIC performance or when the ceiling is expected

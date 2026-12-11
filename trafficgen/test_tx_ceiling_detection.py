@@ -8,7 +8,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from tg_lib import (detect_tx_ceiling, ceiling_to_rate_pct,
+from tg_lib import (detect_tx_ceiling, detect_tx_ceiling_cap,
+                    ceiling_to_rate_pct, tx_saturated_below_target,
                     negative_packet_exceeds_tolerance, tx_rate_outside_tolerance,
                     TX_CEILING_CONSISTENCY_TOLERANCE, TX_CEILING_MIN_OBSERVATIONS)
 
@@ -126,6 +127,65 @@ def test_failure_gates():
                         tx_rate_outside_tolerance(50.0, 58.0, 5))
      return failures
 
+def test_tx_saturated_below_target_gates():
+     """Only devices saturated below their own target carry ceiling evidence."""
+     failures = 0
+     failures += _check("saturated below target", tx_saturated_below_target(50.0, 58.0, 5))
+     failures += _check("within tolerance excluded", not tx_saturated_below_target(57.0, 58.0, 5))
+     failures += _check("overshoot excluded", not tx_saturated_below_target(65.0, 58.0, 5))
+     failures += _check("zero target excluded", not tx_saturated_below_target(50.0, 0.0, 5))
+     failures += _check("zero achieved excluded", not tx_saturated_below_target(0.0, 58.0, 5))
+     return failures
+
+
+def test_cap_heterogeneous_pct():
+     """25G port (target 37.2) + 100G port (target 148.8) at 100%: each
+     device's ceiling converts with its own target, so the 100G port
+     limits at ~39.3% instead of max/first-target ~157%."""
+     state = {}
+     observations = {0: 35.0, 1: 58.5}
+     targets = {0: 37.2, 1: 148.8}
+     result = detect_tx_ceiling_cap(state, observations, targets, 100.0, '%')
+     failures = _check("hetero pct unconfirmed first", result is None, "got %s" % result)
+     result = detect_tx_ceiling_cap(state, observations, targets, 100.0, '%')
+     expected = 58.5 / 148.8 * 100.0
+     failures += _check("hetero pct limiting device",
+                        result is not None and result['device'] == 1,
+                        "got %s" % result)
+     failures += _check("hetero pct cap ~39.3%",
+                        result is not None and abs(result['cap_rate'] - expected) < 0.01,
+                        "got %s" % (result and result['cap_rate']))
+     return failures
+
+
+def test_cap_mpps_takes_minimum():
+     """In mpps mode the cap is the minimum confirmed ceiling, not the max."""
+     state = {}
+     observations = {0: 37.2, 1: 58.5}
+     targets = {0: 50.0, 1: 50.0}
+     result = detect_tx_ceiling_cap(state, observations, targets, 50.0, 'mpps')
+     failures = _check("mpps unconfirmed first", result is None, "got %s" % result)
+     result = detect_tx_ceiling_cap(state, observations, targets, 50.0, 'mpps')
+     failures += _check("mpps cap is min ceiling",
+                        result is not None and abs(result['cap_rate'] - 37.2) < 0.001,
+                        "got %s" % (result and result['cap_rate']))
+     failures += _check("mpps limiting device",
+                        result is not None and result['device'] == 0,
+                        "got %s" % result)
+     return failures
+
+
+def test_cap_ignores_unconfirmed_device():
+     """A device with one observation must not lower the confirmed cap."""
+     state = {}
+     targets = {0: 148.8, 1: 148.8}
+     detect_tx_ceiling_cap(state, {0: 58.5}, targets, 100.0, '%')
+     result = detect_tx_ceiling_cap(state, {0: 58.5, 1: 30.0}, targets, 100.0, '%')
+     failures = _check("unconfirmed device excluded",
+                        result is not None and abs(result['cap_rate'] - 58.5 / 148.8 * 100.0) < 0.01,
+                        "got %s" % (result and result['cap_rate']))
+     return failures
+
 
 
 
@@ -140,5 +200,9 @@ if __name__ == "__main__":
      total_failures += test_ceiling_to_rate_pct_invalid()
      total_failures += test_failure_gates()
      total_failures += test_scenario_02da9ca1()
+     total_failures += test_tx_saturated_below_target_gates()
+     total_failures += test_cap_heterogeneous_pct()
+     total_failures += test_cap_mpps_takes_minimum()
+     total_failures += test_cap_ignores_unconfirmed_device()
      print("\n%d total failures" % total_failures)
      sys.exit(0 if total_failures == 0 else 1)
